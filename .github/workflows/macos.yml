@@ -32,7 +32,6 @@ jobs:
           sw_vers
           uname -m
           clang++ --version
-          # std::jthread が使えるか最初に軽く確認（失敗すれば vcpkg ビルド前に即停止）
           echo -e '#include <thread>\nint main(){ std::jthread t; }' | \
             clang++ -std=c++20 -x c++ - -o /tmp/jthread_test
           rm -f /tmp/jthread_test
@@ -81,6 +80,58 @@ jobs:
                   if new_text != text:
                       print(f"Patched: {path}")
                       path.write_text(new_text, encoding="utf-8")
+          PY
+
+      - name: Patch libcurl CA bundle path for macOS
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+
+          helper = """#include <cstdlib>
+          static CURL* beammp_curl_easy_init() {
+              CURL* handle = curl_easy_init();
+              if (handle != nullptr) {
+                  const char* ca = std::getenv("CURL_CA_BUNDLE");
+                  if (ca == nullptr || ca[0] == '\\0') {
+                      ca = std::getenv("SSL_CERT_FILE");
+                  }
+                  if (ca == nullptr || ca[0] == '\\0') {
+                      ca = "/etc/ssl/cert.pem";
+                  }
+                  curl_easy_setopt(handle, CURLOPT_CAINFO, ca);
+              }
+              return handle;
+          }
+          """
+
+          patched_any = False
+          for path in sorted(pathlib.Path("src").rglob("*.cpp")):
+              text = path.read_text(encoding="utf-8", errors="replace")
+              if "curl_easy_init()" not in text:
+                  continue
+              if "beammp_curl_easy_init" in text:
+                  print(f"Already patched: {path}")
+                  patched_any = True
+                  continue
+
+              for i, line in enumerate(text.splitlines(), 1):
+                  if "CURLOPT_CAINFO" in line or "CURLOPT_CAPATH" in line or "curl_easy_init()" in line:
+                      print(f"  {path}:{i}: {line.strip()}")
+
+              inc_match = re.search(r'^\s*#\s*include\s*<curl/curl\.h>.*$', text, re.MULTILINE)
+              if not inc_match:
+                  print(f"Skipping (no #include <curl/curl.h>): {path}")
+                  continue
+
+              text = text.replace("curl_easy_init()", "beammp_curl_easy_init()")
+              insert_pos = inc_match.end()
+              text = text[:insert_pos] + "\n" + helper + text[insert_pos:]
+              path.write_text(text, encoding="utf-8")
+              print(f"Patched CA bundle default in: {path}")
+              patched_any = True
+
+          if not patched_any:
+              print("::warning::No curl_easy_init() call found in src/*.cpp")
           PY
 
       - name: Restore vcpkg binary cache
