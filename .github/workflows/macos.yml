@@ -132,11 +132,24 @@ jobs:
 
       - name: Verify binary and archive
         run: |
-          file bin/BeamMP-Server
-          otool -L bin/BeamMP-Server
-          otool -l bin/BeamMP-Server | grep -A 3 LC_BUILD_VERSION || true
-          chmod +x bin/BeamMP-Server
-          tar -czf "BeamMP-Server-${{ inputs.ref }}-macos15-x86_64.tar.gz" -C bin BeamMP-Server
+          if [ -f bin/BeamMP-Server ]; then
+            BIN_PATH="bin/BeamMP-Server"
+          elif [ -f bin/BeamMP-Server.app/Contents/MacOS/BeamMP-Server ]; then
+            BIN_PATH="bin/BeamMP-Server.app/Contents/MacOS/BeamMP-Server"
+          else
+            echo "::error::BeamMP-Server binary not found!"
+            find bin -maxdepth 4
+            exit 1
+          fi
+
+          echo "Found binary: $BIN_PATH"
+          file "$BIN_PATH"
+          otool -L "$BIN_PATH"
+          otool -l "$BIN_PATH" | grep -A 3 LC_BUILD_VERSION || true
+
+          cp "$BIN_PATH" BeamMP-Server
+          chmod +x BeamMP-Server
+          tar -czf "BeamMP-Server-${{ inputs.ref }}-macos15-x86_64.tar.gz" BeamMP-Server
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
