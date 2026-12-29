@@ -87,9 +87,12 @@ jobs:
           python3 - <<'PY'
           import pathlib, re
 
-          helper = """#include <cstdlib>
-          static CURL* beammp_curl_easy_init() {
-              CURL* handle = curl_easy_init();
+          helper = """#ifndef BEAMMP_CURL_CA_HELPER_INCLUDED
+          #define BEAMMP_CURL_CA_HELPER_INCLUDED
+          #include <curl/curl.h>
+          #include <cstdlib>
+          static inline CURL* beammp_curl_easy_init() {
+              CURL* handle = ::curl_easy_init();
               if (handle != nullptr) {
                   const char* ca = std::getenv("CURL_CA_BUNDLE");
                   if (ca == nullptr || ca[0] == '\\0') {
@@ -98,40 +101,72 @@ jobs:
                   if (ca == nullptr || ca[0] == '\\0') {
                       ca = "/etc/ssl/cert.pem";
                   }
-                  curl_easy_setopt(handle, CURLOPT_CAINFO, ca);
+                  ::curl_easy_setopt(handle, CURLOPT_CAINFO, ca);
               }
               return handle;
           }
+          #endif
           """
 
+          call_re = re.compile(r'(?<![\w])(?:::)?curl_easy_init\s*\(\s*\)')
           patched_any = False
-          for path in sorted(pathlib.Path("src").rglob("*.cpp")):
-              text = path.read_text(encoding="utf-8", errors="replace")
-              if "curl_easy_init()" not in text:
+
+          for base in ("include", "src", "deps"):
+              root = pathlib.Path(base)
+              if not root.exists():
                   continue
-              if "beammp_curl_easy_init" in text:
-                  print(f"Already patched: {path}")
+              for path in sorted(root.rglob("*")):
+                  if path.suffix not in {".h", ".hpp", ".c", ".cpp"} or not path.is_file():
+                      continue
+                  text = path.read_text(encoding="utf-8", errors="replace")
+                  if not call_re.search(text):
+                      continue
+                  if "beammp_curl_easy_init" in text:
+                      print(f"Already patched: {path}")
+                      patched_any = True
+                      continue
+
+                  print(f"Found curl_easy_init in: {path}")
+                  lines = text.splitlines(keepends=True)
+                  new_lines = []
+                  count = 0
+                  for idx, line in enumerate(lines, 1):
+                      stripped = line.lstrip()
+                      if not stripped.startswith("//") and call_re.search(line):
+                          print(f"  L{idx}: {line.strip()}")
+                          line = call_re.sub("beammp_curl_easy_init()", line)
+                          count += 1
+                      new_lines.append(line)
+
+                  if count == 0:
+                      continue
+
+                  text = "".join(new_lines)
+                  # #include <curl/curl.h> の直後、なければ最初の #include の直後に挿入
+                  inc_curl = re.search(r'^\s*#\s*include\s*<curl/curl\.h>.*$', text, re.MULTILINE)
+                  if inc_curl:
+                      pos = inc_curl.end()
+                  else:
+                      inc_any = re.search(r'^\s*#\s*include\s+.*$', text, re.MULTILINE)
+                      pos = inc_any.end() if inc_any else 0
+
+                  text = text[:pos] + "\n" + helper + text[pos:]
+                  path.write_text(text, encoding="utf-8")
+                  print(f"Patched {count} call(s) in: {path}")
                   patched_any = True
-                  continue
-
-              for i, line in enumerate(text.splitlines(), 1):
-                  if "CURLOPT_CAINFO" in line or "CURLOPT_CAPATH" in line or "curl_easy_init()" in line:
-                      print(f"  {path}:{i}: {line.strip()}")
-
-              inc_match = re.search(r'^\s*#\s*include\s*<curl/curl\.h>.*$', text, re.MULTILINE)
-              if not inc_match:
-                  print(f"Skipping (no #include <curl/curl.h>): {path}")
-                  continue
-
-              text = text.replace("curl_easy_init()", "beammp_curl_easy_init()")
-              insert_pos = inc_match.end()
-              text = text[:insert_pos] + "\n" + helper + text[insert_pos:]
-              path.write_text(text, encoding="utf-8")
-              print(f"Patched CA bundle default in: {path}")
-              patched_any = True
 
           if not patched_any:
-              print("::warning::No curl_easy_init() call found in src/*.cpp")
+              print("::warning::No curl_easy_init() call found in include/, src/, deps/. Dumping curl references:")
+              for base in ("include", "src"):
+                  root = pathlib.Path(base)
+                  if not root.exists():
+                      continue
+                  for path in sorted(root.rglob("*")):
+                      if path.suffix not in {".h", ".hpp", ".c", ".cpp"} or not path.is_file():
+                          continue
+                      for idx, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                          if re.search(r'curl|httplib|Curl error|CURLOPT_', line, re.IGNORECASE):
+                              print(f"  {path}:{idx}: {line.strip()}")
           PY
 
       - name: Restore vcpkg binary cache
