@@ -18,138 +18,82 @@ jobs:
     timeout-minutes: 60
 
     steps:
-      - name: Select Xcode 26 (for std::jthread support)
-        run: |
-          echo "Installed Xcodes:"
-          ls -d /Applications/Xcode*.app
-          XCODE_PATH="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)"
-          if [ -z "$XCODE_PATH" ]; then
-            echo "::error::Xcode 26 was not found on this runner."
-            exit 1
-          fi
-          echo "Selecting: $XCODE_PATH"
-          sudo xcode-select -s "$XCODE_PATH"
-          sw_vers
-          uname -m
-          clang++ --version
-          # std::jthread が使えるか最初に軽く確認（失敗すれば vcpkg ビルド前に即停止）
-          echo -e '#include <thread>\nint main(){ std::jthread t; }' | \
-            clang++ -std=c++20 -x c++ - -o /tmp/jthread_test
-          rm -f /tmp/jthread_test
-          echo "std::jthread check: OK"
-
-      - name: Checkout source code (with submodules)
+      - name: Checkout
         uses: actions/checkout@v7
         with:
-          repository: BeamMP/BeamMP-Server
           ref: ${{ inputs.ref }}
           submodules: recursive
 
-      - name: Unshallow vcpkg submodule
+      - name: Prepare environment & patch sources
         run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -n 1)"
           if [ "$(git -C vcpkg rev-parse --is-shallow-repository)" = "true" ]; then
-            echo "vcpkg is shallow, fetching full history..."
             git -C vcpkg fetch --unshallow
-          else
-            echo "vcpkg already has full history."
           fi
+          command -v cmake >/dev/null || brew install cmake
+          command -v ninja >/dev/null || brew install ninja
+          command -v pkg-config >/dev/null || brew install pkg-config
 
-      - name: Ensure build tools
-        run: |
-          for tool in cmake ninja pkg-config; do
-            if ! command -v "$tool" >/dev/null 2>&1; then
-              brew install "$tool"
-            fi
-            echo "$tool: $(command -v "$tool")"
-          done
-
-      - name: Patch BeamMP-Server sources (sol::nil_t -> sol::lua_nil_t)
-        run: |
           python3 - <<'PY'
           import pathlib, re
 
           for base in ("include", "src"):
-              root = pathlib.Path(base)
-              if not root.exists():
-                  continue
-              for path in root.rglob("*"):
-                  if path.suffix not in {".h", ".hpp", ".cpp"} or not path.is_file():
-                      continue
-                  text = path.read_text(encoding="utf-8", errors="replace")
-                  new_text = re.sub(r"\bsol::nil_t\b", "sol::lua_nil_t", text)
-                  new_text = re.sub(r"\bsol::nil\b", "sol::lua_nil", new_text)
-                  if new_text != text:
-                      print(f"Patched: {path}")
-                      path.write_text(new_text, encoding="utf-8")
+              for p in pathlib.Path(base).rglob("*"):
+                  if p.suffix in {".h", ".hpp", ".cpp"} and p.is_file():
+                      t = p.read_text(encoding="utf-8", errors="replace")
+                      nt = re.sub(r"\bsol::nil_t\b", "sol::lua_nil_t", t)
+                      nt = re.sub(r"\bsol::nil\b", "sol::lua_nil", nt)
+                      if nt != t:
+                          p.write_text(nt, encoding="utf-8")
+
+          p = pathlib.Path("src/Http.cpp")
+          t = p.read_text(encoding="utf-8")
+          if "beammp_curl_easy_perform" not in t:
+              t = re.sub(r"\bcurl_easy_init\s*\(\s*\)", "beammp_curl_easy_init()", t)
+              t = re.sub(r"\bcurl_easy_perform\s*\(", "beammp_curl_easy_perform(", t)
+              header = (
+                  '#include <curl/curl.h>\n#include <cstdlib>\n'
+                  'static inline void beammp_apply_ca(CURL* h) {\n'
+                  '    if (!h) return;\n'
+                  '    const char* ca = std::getenv("CURL_CA_BUNDLE");\n'
+                  '    if (!ca || !*ca) ca = std::getenv("SSL_CERT_FILE");\n'
+                  '    ::curl_easy_setopt(h, CURLOPT_CAINFO, (ca && *ca) ? ca : "/etc/ssl/cert.pem");\n'
+                  '}\n'
+                  'static inline CURL* beammp_curl_easy_init() { CURL* h = ::curl_easy_init(); beammp_apply_ca(h); return h; }\n'
+                  'static inline CURLcode beammp_curl_easy_perform(CURL* h) { beammp_apply_ca(h); return ::curl_easy_perform(h); }\n'
+              )
+              p.write_text(header + t, encoding="utf-8")
           PY
 
-      - name: Restore vcpkg binary cache
+      - name: Cache vcpkg
         uses: actions/cache@v6
         with:
-          path: |
-            ${{ runner.temp }}/vcpkg-cache
+          path: ${{ runner.temp }}/vcpkg-cache
           key: vcpkg-macos15-x64-xcode26-${{ hashFiles('vcpkg.json', '.gitmodules') }}
-          restore-keys: |
-            vcpkg-macos15-x64-xcode26-
+          restore-keys: vcpkg-macos15-x64-xcode26-
 
-      - name: Configure with CMake
+      - name: Configure & patch sol2
         env:
           VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}/vcpkg-cache
         run: |
           mkdir -p "$VCPKG_DEFAULT_BINARY_CACHE"
-          cmake -S . -B bin -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0
-
-      - name: Patch sol2 header (fix emplace bug on Clang 19+ / Apple Clang 17+)
-        run: |
+          cmake -S . -B bin -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0
           python3 - <<'PY'
           import pathlib
-
-          path = pathlib.Path("bin/vcpkg_installed/x64-osx/include/sol/optional_implementation.hpp")
-          if not path.exists():
-              raise SystemExit(f"Not found: {path}")
-
-          text = path.read_text(encoding="utf-8")
+          p = pathlib.Path("bin/vcpkg_installed/x64-osx/include/sol/optional_implementation.hpp")
           old = "this->construct(std::forward<Args>(args)...);"
-          new = (
-              "new (static_cast<void*>(this)) optional(std::in_place, std::forward<Args>(args)...);\n"
-              "\t\t\treturn **this;"
-          )
-          if old in text:
-              print(f"Found {text.count(old)} occurrence(s) in {path}, patching...")
-              path.write_text(text.replace(old, new), encoding="utf-8")
-              print("Patched sol/optional_implementation.hpp successfully.")
-          else:
-              print("Pattern not found (already patched or different sol2 version).")
+          new = "new (static_cast<void*>(this)) optional(std::in_place, std::forward<Args>(args)...);\n\t\t\treturn **this;"
+          p.write_text(p.read_text(encoding="utf-8").replace(old, new), encoding="utf-8")
           PY
 
-      - name: Build BeamMP-Server
+      - name: Build & package
         env:
           VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}/vcpkg-cache
         run: |
-          cmake --build bin --parallel --config Release -t BeamMP-Server
-          
-      - name: Verify binary and archive
-        run: |
-          if [ -f bin/BeamMP-Server ]; then
-            BIN_PATH="bin/BeamMP-Server"
-          elif [ -f bin/BeamMP-Server.app/Contents/MacOS/BeamMP-Server ]; then
-            BIN_PATH="bin/BeamMP-Server.app/Contents/MacOS/BeamMP-Server"
-          else
-            echo "::error::BeamMP-Server binary not found!"
-            find bin -maxdepth 4
-            exit 1
-          fi
-
-          echo "Found binary: $BIN_PATH"
-          file "$BIN_PATH"
-          otool -L "$BIN_PATH"
-          otool -l "$BIN_PATH" | grep -A 3 LC_BUILD_VERSION || true
-
-          # CLI 実行しやすいよう単体の BeamMP-Server としてアーカイブ
-          cp "$BIN_PATH" BeamMP-Server
-          chmod +x BeamMP-Server
+          cmake --build bin --parallel -t BeamMP-Server
+          BIN="bin/BeamMP-Server.app/Contents/MacOS/BeamMP-Server"
+          [ -f bin/BeamMP-Server ] && BIN="bin/BeamMP-Server"
+          cp "$BIN" BeamMP-Server && chmod +x BeamMP-Server
           tar -czf "BeamMP-Server-${{ inputs.ref }}-macos15-x86_64.tar.gz" BeamMP-Server
 
       - name: Upload artifact
@@ -158,11 +102,3 @@ jobs:
           name: BeamMP-Server-${{ inputs.ref }}-macos15-x86_64
           path: BeamMP-Server-${{ inputs.ref }}-macos15-x86_64.tar.gz
           retention-days: 30
-
-      - name: Show vcpkg install log on failure
-        if: failure()
-        run: |
-          if [ -f bin/vcpkg-manifest-install.log ]; then
-            echo "=== bin/vcpkg-manifest-install.log ==="
-            cat bin/vcpkg-manifest-install.log
-          fi
