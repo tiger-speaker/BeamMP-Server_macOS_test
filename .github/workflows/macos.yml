@@ -1,4 +1,4 @@
-name: Build BeamMP-Server (macOS 15 x86_64)
+name: macOS 15 x86_64
 
 on:
   workflow_dispatch:
@@ -32,6 +32,7 @@ jobs:
           sw_vers
           uname -m
           clang++ --version
+          # std::jthread が使えるか最初に軽く確認（失敗すれば vcpkg ビルド前に即停止）
           echo -e '#include <thread>\nint main(){ std::jthread t; }' | \
             clang++ -std=c++20 -x c++ - -o /tmp/jthread_test
           rm -f /tmp/jthread_test
@@ -82,92 +83,6 @@ jobs:
                       path.write_text(new_text, encoding="utf-8")
           PY
 
-      - name: Patch libcurl CA bundle path for macOS
-        run: |
-          python3 - <<'PY'
-          import pathlib, re
-
-          helper = """#ifndef BEAMMP_CURL_CA_HELPER_INCLUDED
-          #define BEAMMP_CURL_CA_HELPER_INCLUDED
-          #include <curl/curl.h>
-          #include <cstdlib>
-          static inline void beammp_apply_ca(CURL* handle) {
-              if (handle != nullptr) {
-                  const char* ca = std::getenv("CURL_CA_BUNDLE");
-                  if (ca == nullptr || ca[0] == '\\0') {
-                      ca = std::getenv("SSL_CERT_FILE");
-                  }
-                  if (ca == nullptr || ca[0] == '\\0') {
-                      ca = "/etc/ssl/cert.pem";
-                  }
-                  ::curl_easy_setopt(handle, CURLOPT_CAINFO, ca);
-              }
-          }
-          static inline CURL* beammp_curl_easy_init() {
-              CURL* handle = ::curl_easy_init();
-              beammp_apply_ca(handle);
-              return handle;
-          }
-          static inline CURLcode beammp_curl_easy_perform(CURL* handle) {
-              beammp_apply_ca(handle);
-              return ::curl_easy_perform(handle);
-          }
-          #endif
-          """
-
-          init_re = re.compile(r'(?<![\w])(?:::)?curl_easy_init\s*\(\s*\)')
-          perf_re = re.compile(r'(?<![\w])(?:::)?curl_easy_perform\s*\(')
-
-          for base in ("include", "src", "deps"):
-              root = pathlib.Path(base)
-              if not root.exists():
-                  continue
-              for path in sorted(root.rglob("*")):
-                  if path.suffix not in {".h", ".hpp", ".c", ".cpp"} or not path.is_file():
-                      continue
-                  text = path.read_text(encoding="utf-8", errors="replace")
-                  if not (init_re.search(text) or perf_re.search(text)):
-                      continue
-                  if "beammp_curl_easy_perform" in text:
-                      print(f"Already patched: {path}")
-                      continue
-
-                  print(f"Patching: {path}")
-                  lines = text.splitlines(keepends=True)
-                  new_lines = []
-                  init_cnt = 0
-                  perf_cnt = 0
-                  for idx, line in enumerate(lines, 1):
-                      stripped = line.lstrip()
-                      if not stripped.startswith("//"):
-                          if "curl_easy_reset" in line or "CURLOPT_CAINFO" in line or "CURLOPT_CAPATH" in line:
-                              print(f"  [info] L{idx}: {line.strip()}")
-                          if init_re.search(line):
-                              print(f"  [init] L{idx}: {line.strip()}")
-                              line = init_re.sub("beammp_curl_easy_init()", line)
-                              init_cnt += 1
-                          if perf_re.search(line):
-                              print(f"  [perf] L{idx}: {line.strip()}")
-                              line = perf_re.sub("beammp_curl_easy_perform(", line)
-                              perf_cnt += 1
-                      new_lines.append(line)
-
-                  if init_cnt == 0 and perf_cnt == 0:
-                      continue
-
-                  text = "".join(new_lines)
-                  inc_curl = re.search(r'^\s*#\s*include\s*<curl/curl\.h>.*$', text, re.MULTILINE)
-                  if inc_curl:
-                      pos = inc_curl.end()
-                  else:
-                      inc_any = re.search(r'^\s*#\s*include\s+.*$', text, re.MULTILINE)
-                      pos = inc_any.end() if inc_any else 0
-
-                  text = text[:pos] + "\n" + helper + text[pos:]
-                  path.write_text(text, encoding="utf-8")
-                  print(f"Patched init={init_cnt}, perform={perf_cnt} in: {path}")
-          PY
-
       - name: Restore vcpkg binary cache
         uses: actions/cache@v6
         with:
@@ -214,7 +129,7 @@ jobs:
           VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}/vcpkg-cache
         run: |
           cmake --build bin --parallel --config Release -t BeamMP-Server
-
+          
       - name: Verify binary and archive
         run: |
           if [ -f bin/BeamMP-Server ]; then
@@ -232,6 +147,7 @@ jobs:
           otool -L "$BIN_PATH"
           otool -l "$BIN_PATH" | grep -A 3 LC_BUILD_VERSION || true
 
+          # CLI 実行しやすいよう単体の BeamMP-Server としてアーカイブ
           cp "$BIN_PATH" BeamMP-Server
           chmod +x BeamMP-Server
           tar -czf "BeamMP-Server-${{ inputs.ref }}-macos15-x86_64.tar.gz" BeamMP-Server
